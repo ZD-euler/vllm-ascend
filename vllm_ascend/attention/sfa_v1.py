@@ -992,6 +992,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.layerwise_kv_cache_hook: Any = None
 
         ascend_config = get_ascend_config()
+        self._on_demand_kv = getattr(ascend_config, "sfa_dcp_on_demand_kv", False) is True
         self.vllm_config = get_current_vllm_config()
         self.use_pcp = is_pcp_enabled(self.vllm_config)
         self.is_pcp_decode_sharded = self.vllm_config.parallel_config.pcp_shard_decode_requests

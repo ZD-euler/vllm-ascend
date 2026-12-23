@@ -24,7 +24,7 @@ import subprocess
 import sys
 from sysconfig import get_paths
 
-from setuptools import Command, Extension, find_packages, setup
+from setuptools import Command, Distribution, Extension, find_packages, setup
 from setuptools.command.build_ext import build_ext
 from setuptools.command.build_py import build_py
 from setuptools.command.develop import develop
@@ -469,8 +469,31 @@ cmdclass = {
     "install": custom_install,
 }
 
+# The optional DCP8 build is staged before wheel creation. Package only
+# the fixed runtime files, and never distribute an incomplete plugin.
+_DCP8_DIR = "attention/context_parallel/_dcp8_fused"
+_DCP8_ROOT = get_path("vllm_ascend", _DCP8_DIR)
+_DCP8_DATA = []
+if os.path.lexists(_DCP8_ROOT):
+    if os.path.islink(_DCP8_ROOT) or not os.path.isdir(_DCP8_ROOT):
+        raise RuntimeError(f"Expected a package-owned DCP8 directory at {_DCP8_ROOT}")
+    for filename in ("manifest.json", "libdcp8_kernel.so", "libdcp8_fused.so"):
+        path = os.path.join(_DCP8_ROOT, filename)
+        if os.path.islink(path) or not os.path.isfile(path):
+            raise RuntimeError(f"Missing or invalid staged DCP8 plugin file at {path}")
+        _DCP8_DATA.append(f"{_DCP8_DIR}/{filename}")
+
+
+class AscendDistribution(Distribution):
+    def has_ext_modules(self):
+        # A staged plugin also needs a platform wheel when the main native
+        # extension build is disabled.
+        return bool(_DCP8_DATA) or super().has_ext_modules()
+
+
 setup(
     name="vllm_ascend",
+    distclass=AscendDistribution,
     # Follow:
     # https://packaging.python.org/en/latest/specifications/version-specifiers
     version=VERSION,
@@ -496,6 +519,7 @@ setup(
     ],
     packages=find_packages(exclude=("docs", "examples", "tests*", "csrc")),
     package_data={
+        "vllm_ascend": _DCP8_DATA,
         "vllm_ascend.observability.ms_metrics": ["config/*.yaml"],
     },
     python_requires=">=3.10",

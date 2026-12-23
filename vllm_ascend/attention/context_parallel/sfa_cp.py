@@ -1,11 +1,15 @@
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from types import ModuleType
 from typing import TypeVar
 
 import torch
 from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group, get_tp_group
+from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -16,6 +20,14 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     DCPMetadataBuilderMixin,
     build_pcp_ordered_slot_mapping,
     get_cp_max_num_reqs,
+)
+from vllm_ascend.attention.context_parallel.sfa_dcp_on_demand import (
+    OnDemandKVPlan,
+    OnDemandKVTransfer,
+    OnDemandQueryCache,
+    build_on_demand_kv_plan,
+    prepare_on_demand_kv,
+    use_dcp8_fused,
 )
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     _index_select_kv_blocks,
@@ -47,9 +59,11 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.utils import (
     enable_sfa_dcp_force_tmajor_restore,
+    enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
     is_pd_decode_recompute_scheduler_enabled,
     model_uses_kpool_indexer,
+    parse_layer_idx,
 )
 
 
@@ -61,11 +75,24 @@ class DCPGatherContext:
     handle: torch.distributed.Work | None
     restore_perm: tuple[int, ...] | None
     split_sizes: tuple[int, ...]
+    on_demand: OnDemandKVTransfer | None = None
 
     def wait(self) -> None:
         if self.handle is not None:
-            self.handle.wait()
+            if self.on_demand is None:
+                self.handle.wait()
+            else:
+                self.on_demand.wait(self.handle)
             self.handle = None
+
+
+@dataclass(slots=True)
+class SharedKVPlan:
+    """Row addresses for consecutive followers of one IndexCache buffer."""
+
+    layer_idx: int
+    buffer: torch.Tensor
+    plan: OnDemandKVPlan
 
 
 @dataclass
@@ -79,6 +106,8 @@ class DCPContext:
     kv_gather_block_table: torch.Tensor | None = None
     gather_context: DCPGatherContext | None = None
     smla_sinks: torch.Tensor | None = None
+    shared_kv_plan: SharedKVPlan | None = None
+    query_cache: OnDemandQueryCache | None = None
 
 
 @dataclass
@@ -562,6 +591,8 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
     """DCP execution, inheriting the shared ordinary and PCP preprocessing."""
 
     can_return_lse_for_decode: bool = True
+    _on_demand_kv: bool = False
+    _on_demand_layer_idx: int | None = None
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -577,6 +608,14 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         if cp_kv_cache_interleave_size <= 0:
             raise RuntimeError(f"Invalid cp_kv_cache_interleave_size: {cp_kv_cache_interleave_size}")
         self._dcp_index_topk = _get_sfa_indexer_output_width(self.vllm_config, self.topk_indices_buffer)
+        self._on_demand_kv = (
+            self._on_demand_kv
+            and enable_sfa_dcp_replicated_indexer(self.vllm_config)
+            and self.pcp_group.world_size == 1
+            and not self._is_mtp_layer
+        )
+        if self._on_demand_kv:
+            self._on_demand_layer_idx = parse_layer_idx(self.layer_name or "")
 
     def _fused_preprocess_type(self) -> PreprocessType | None:
         # K3.1 without PCP writes owner-masked DCP slots directly through PROLOG_V3.
@@ -599,7 +638,18 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             assert isinstance(attn_metadata, AscendSFADCPMetadata)
             assert attn_metadata.dcp_context is not None
             slots = attn_metadata.dcp_context.slot_mapping
-        return super().exec_kv(kv_no_split, cos, sin, kv_cache, slots, attn_metadata, defer_wait=defer_wait)
+        result = super().exec_kv(kv_no_split, cos, sin, kv_cache, slots, attn_metadata, defer_wait=defer_wait)
+        if (
+            self._on_demand_kv
+            and not defer_wait
+            and not self.uses_packed_sfa_main_cache
+            and isinstance(attn_metadata, AscendSFADCPMetadata)
+            and self._can_use_on_demand_kv(kv_cache, attn_metadata)
+        ):
+            # Native split KV has already passed the layerwise wait and cache
+            # write. A follower can overlap this gather with its Q projection.
+            self._start_shared_kv_gather(kv_cache, attn_metadata)
+        return result
 
     def _get_sfa_kv_slot_mapping(self, attn_metadata: M) -> torch.Tensor:
         assert isinstance(attn_metadata, AscendSFADCPMetadata)
@@ -619,9 +669,139 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
 
     def _on_kv_cache_written(self, kv_cache: tuple[torch.Tensor, ...], attn_metadata: M) -> None:
         assert isinstance(attn_metadata, AscendSFADCPMetadata)
-        assert attn_metadata.dcp_context is not None
-        if attn_metadata.dcp_context.kv_gather_block_ids is not None:
-            self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
+        context = attn_metadata.dcp_context
+        assert context is not None
+        if context.kv_gather_block_ids is None:
+            return
+        if self._on_demand_kv:
+            if self.skip_topk:
+                if context.gather_context is not None:
+                    # Native split KV already started this follower's gather.
+                    return
+                if self._can_use_on_demand_kv(kv_cache, attn_metadata):
+                    # Packed KV is committed only after the Q projection.
+                    self._start_shared_kv_gather(kv_cache, attn_metadata)
+                    return
+            # A producer overwrites IndexCache. Keep its original asynchronous
+            # page gather here so it overlaps the indexer, even without followers.
+            context.shared_kv_plan = None
+        self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
+
+    def _can_use_on_demand_kv(self, kv_cache: tuple[torch.Tensor, ...], metadata: AscendSFADCPMetadata) -> bool:
+        context = metadata.dcp_context
+        if (
+            not self._on_demand_kv
+            or not self.skip_topk
+            or self.runtime_has_indexer
+            or self._is_mtp_layer
+            or self._sharded_indexer
+            or self._local_topk
+            or self.qk_rope_head_dim == 0
+            or self.enable_sparse_sfa_turboquant
+            or metadata.pcp_partitioned
+            or metadata.pcp_has_global_prefill
+            # The worker may label one-token prefill chunks DecodeOnly.
+            # Follow the DCP builder's request counts and compact gather metadata.
+            or metadata.num_prefills == 0
+            or metadata.num_decodes
+            or metadata.num_decode_tokens
+            or not 0 < metadata.num_actual_tokens <= metadata.num_input_tokens
+            or metadata.attn_state == AscendAttentionState.SpecDecoding
+            or context is None
+            or context.kv_gather_block_ids is None
+            or context.kv_gather_block_table is None
+            or not context.kv_gather_block_ids.numel()
+        ):
+            return False
+        if is_forward_context_available() and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL:
+            return False
+        if kv_cache[0].device.type == "npu" and torch.npu.is_current_stream_capturing():
+            return False
+        cache = kv_cache[0]
+        if cache.ndim != 4 or cache.shape[1:3] != (metadata.block_size, 1):
+            return False
+        buffer = self.topk_indices_buffer
+        if (
+            buffer is None
+            or buffer.device != cache.device
+            or buffer.dtype != torch.int32
+            or not (buffer.ndim == 2 or (buffer.ndim == 3 and buffer.shape[1] == 1))
+            or buffer.shape[0] < metadata.num_input_tokens
+            or not buffer.shape[-1]
+        ):
+            return False
+        if self.uses_packed_sfa_main_cache:
+            return cache.dtype in (torch.int8, torch.float8_e4m3fn, torch.float8_e5m2)
+        return (
+            len(kv_cache) >= 2
+            and cache.dtype in (torch.bfloat16, torch.float16)
+            and cache.shape[:-1] == kv_cache[1].shape[:-1]
+            and cache.dtype == kv_cache[1].dtype
+        )
+
+    def _start_shared_kv_gather(self, kv_cache: tuple[torch.Tensor, ...], metadata: AscendSFADCPMetadata) -> None:
+        context = metadata.dcp_context
+        assert context is not None
+        assert context.kv_gather_block_ids is not None and context.kv_gather_block_table is not None
+        buffer = self.topk_indices_buffer
+        assert buffer is not None
+        cache = kv_cache[:1] if self.uses_packed_sfa_main_cache else kv_cache[:2]
+        kernels = self._on_demand_kernels(buffer, cache)
+        use_fused = self._on_demand_kv and use_dcp8_fused(cache, buffer, self.dcp_size, metadata.block_size)
+        if use_fused and kernels is not None:
+            kernels = kernels.dcp8_bf16_provider()
+        shared = context.shared_kv_plan
+        plan: OnDemandKVPlan | None
+        # All DCP ranks follow the same layer order and IndexCache bindings.
+        # A new step (including PP receive) starts with an empty DCPContext.
+        if shared is not None and buffer is shared.buffer and self._on_demand_layer_idx == shared.layer_idx + 1:
+            shared.layer_idx += 1
+            plan = shared.plan
+        else:
+            context.shared_kv_plan = None
+            del shared  # Drop any idle transport buffers before building the next plan.
+            if context.query_cache is None:
+                context.query_cache = OnDemandQueryCache()
+            # Use exactly the view consumed by this follower, which can differ
+            # from the indexer's return tensor in width or padding.
+            plan = build_on_demand_kv_plan(
+                self._get_indexcache_topk_indices(metadata.num_input_tokens),
+                metadata.cum_query_lens,
+                metadata.seq_lens,
+                context.kv_gather_block_ids,
+                context.kv_gather_block_table,
+                block_size=metadata.block_size,
+                dcp_size=self.dcp_size,
+                dcp_rank=self.dcp_rank,
+                num_actual_tokens=metadata.num_actual_tokens,
+                reduce_mask=self._reduce_on_demand_mask,
+                kernels=kernels,
+                query_cache=context.query_cache,
+            )
+            if plan is None:
+                self._record_dcp_kv_gather_context(kv_cache, metadata)
+                return
+            if self._on_demand_layer_idx is not None:
+                context.shared_kv_plan = SharedKVPlan(self._on_demand_layer_idx, buffer, plan)
+
+        # A previous follower can lend storage, never the contents of its KV.
+        transfer = prepare_on_demand_kv(cache, plan, kernels=kernels, use_fused=use_fused)
+        gather = self._start_dcp_gather(
+            transfer.send, dim=0, split_sizes=tuple(t.shape[-1] for t in cache), output=transfer.output
+        )
+        gather.on_demand = transfer
+        context.gather_context = gather
+
+    @staticmethod
+    def _on_demand_kernels(topk: torch.Tensor, cache: tuple[torch.Tensor, ...]) -> ModuleType | None:
+        if not HAS_TRITON or topk.device.type != "npu" or torch.npu.current_device() != topk.device.index:
+            return None
+        from vllm_ascend.ops.triton.dcp import sfa_on_demand
+
+        return sfa_on_demand if sfa_on_demand.can_use_triton(topk, cache) else None
+
+    def _reduce_on_demand_mask(self, mask: torch.Tensor) -> None:
+        torch.distributed.all_reduce(mask, op=torch.distributed.ReduceOp.MAX, group=self.dcp_device_group)
 
     @staticmethod
     def _has_pcp_prefill_for_o_proj(attn_metadata: M) -> bool:
@@ -716,10 +896,17 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         x: torch.Tensor,
         dim: int,
         split_sizes: tuple[int, ...],
+        *,
+        output: torch.Tensor | None = None,
     ) -> DCPGatherContext:
         # HCCL does not transport FP8 directly; gather the packed cache as bytes.
         transport = as_byte_view(x)
-        gathered, handle, restore_perm = self._all_gather_dim_async(transport, dim)
+        if output is None:
+            gathered, handle, restore_perm = self._all_gather_dim_async(transport, dim)
+        else:
+            assert dim == 0 and self.dcp_group is not None
+            gathered, handle = all_gather_async(transport, self.dcp_group, output=as_byte_view(output))
+            restore_perm = None
         if transport.dtype != x.dtype:
             gathered = gathered.view(x.dtype)
         return DCPGatherContext(
@@ -763,6 +950,12 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             gather_context = dcp_context.gather_context
             dcp_context.gather_context = None
         assert gather_context is not None
+        if self._on_demand_kv and gather_context.on_demand is not None:
+            return gather_context.on_demand.scatter(
+                self._finish_dcp_packed_gather(gather_context),
+                block_size=attn_metadata.block_size,
+                split_sizes=gather_context.split_sizes,
+            )
         return self._finish_dcp_gather(gather_context)
 
     def _all_gather_dim_async(
