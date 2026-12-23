@@ -1,0 +1,61 @@
+cmake_minimum_required(VERSION 3.16)
+project(dcp8_fused LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(RUN_MODE npu CACHE STRING "AscendC execution mode")
+if(NOT SOC_VERSION MATCHES "^Ascend910_(9382|9391)$")
+    message(FATAL_ERROR "Missing or unsupported A3 target: ${SOC_VERSION}")
+endif()
+set(DCP8_EXPECTED_SOC "${SOC_VERSION}")
+set(ASCEND_CANN_PACKAGE_PATH "${ASCEND_HOME_PATH}")
+foreach(subdir tools/tikcpp/ascendc_kernel_cmake compiler/tikcpp/ascendc_kernel_cmake
+               ascendc_devkit/tikcpp/samples/cmake)
+    if(EXISTS "${ASCEND_HOME_PATH}/${subdir}/ascendc.cmake")
+        set(ASCENDC_CMAKE_DIR "${ASCEND_HOME_PATH}/${subdir}")
+        break()
+    endif()
+endforeach()
+if(NOT ASCENDC_CMAKE_DIR)
+    message(FATAL_ERROR "No AscendC CMake module under ${ASCEND_HOME_PATH}")
+endif()
+message(STATUS "DCP8 toolkit ${ASCENDC_CMAKE_DIR}, chip ${SOC_VERSION}, Torch ${TORCH_PATH}")
+include("${ASCENDC_CMAKE_DIR}/ascendc.cmake")
+option(DCP8_BUILD_SCATTER "Restore split KV fields" ON)
+option(DCP8_BUILD_PACK "Gather physical rows into the send wire" OFF)
+option(DCP8_BUILD_MARK "Accumulate the local TopK union" OFF)
+option(DCP8_BUILD_SLOTS "Compact the global mask into slot lists" OFF)
+set(binding_sources binding.cpp)
+foreach(op SCATTER PACK MARK SLOTS)
+    if(DCP8_BUILD_${op})
+        string(TOLOWER "${op}" name)
+        list(APPEND kernel_sources "${CMAKE_CURRENT_SOURCE_DIR}/${name}_kernel.cpp")
+        list(APPEND binding_definitions "DCP8_BUILD_${op}=1")
+        list(APPEND enabled_ops "${name}_")
+    endif()
+endforeach()
+if(NOT kernel_sources)
+    message(FATAL_ERROR "Select at least one DCP8 operator")
+endif()
+if(DCP8_BUILD_SLOTS)
+    list(APPEND binding_sources slots_binding.cpp)
+endif()
+string(REPLACE ";" "\n" enabled_lines "${enabled_ops}")
+file(WRITE "${CMAKE_BINARY_DIR}/enabled_ops.txt" "${enabled_lines}\n")
+message(STATUS "DCP8 enabled operators ${enabled_ops}")
+ascendc_library(dcp8_kernel SHARED ${kernel_sources})
+
+add_library(dcp8_fused SHARED ${binding_sources})
+target_compile_definitions(dcp8_fused PRIVATE ${binding_definitions} _GLIBCXX_USE_CXX11_ABI=${TORCH_ABI}
+                                              DCP8_EXPECTED_SOC="${DCP8_EXPECTED_SOC}")
+target_include_directories(dcp8_fused PRIVATE
+    "${PYTHON_INCLUDE_PATH}"
+    "${TORCH_PATH}/include"
+    "${TORCH_PATH}/include/torch/csrc/api/include"
+    "${ASCEND_HOME_PATH}/include"
+    "${TORCH_NPU_PATH}/include")
+target_link_directories(dcp8_fused PRIVATE
+    "${TORCH_PATH}/lib"
+    "${TORCH_NPU_PATH}/lib"
+    "${ASCEND_HOME_PATH}/lib64")
+target_link_libraries(dcp8_fused PRIVATE dcp8_kernel torch_npu torch torch_cpu c10 ascendcl)
+set_target_properties(dcp8_fused PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "$ORIGIN;$ORIGIN/lib")

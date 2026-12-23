@@ -57,6 +57,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_cpu_binding`                | bool | `True`  | Enables Ascend-native CPU binding on ARM servers. Set to `False` to disable. See [CPU Binding](../feature_guide/cpu_binding.md). |
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
 | `enable_kv_nz`                      | bool | `False` | Whether to enable KV cache NZ layout. This option only takes effect on models using MLA (e.g., DeepSeek).                                      |
+| `sfa_dcp_on_demand_kv` | bool | `False` | Gather selected KV rows for SFA layers that reuse TopK indices during DCP prefill. See [On-demand SFA KV gathering](#sfa_dcp_on_demand_kv) for eligibility and costs. |
 | `kv_pool_range_debug`               | bool | `False` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
 | `mc2_comm_alg`                      | str  | `""`    | Set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is supported by A2/A3/A5, and `"fullmesh_v2"` is only supported by A3 now. For `"hierarchy"`, keep fused MC2 disabled (the default). |
 | `enable_prefill_mc2`                | bool | `False` | Whether to reserve mc2_token_capacity for prefill batches. When enabled, `max_num_batched_tokens` is used to calculate the mc2_token_capacity instead of the decode-only capacity. In this scenario, the recommended maximum value of `max_num_batched_tokens` is `tp_size * 512`. This is a temporary switch; once MC2 operators are complete for all scenarios, this switch will be removed and MC2 will be enabled by default. |
@@ -81,6 +82,22 @@ The following table lists additional configuration options available in vLLM Asc
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
+
+<span id="sfa_dcp_on_demand_kv"></span>**On-demand SFA KV gathering**
+
+Set `--additional-config '{"sfa_dcp_on_demand_kv": true}'` for prefill-only SFA batches with a replicated indexer, one KV head, DCP size greater than 1 and PCP size 1. The default is `false`. Layers that compute TopK still gather all requested KV pages asynchronously while the indexer runs. The first layer that reuses TopK combines selected rows across the batch within its DCP group. Data-parallel replicas form separate unions. Consecutive layers that reuse the same TopK buffer share the row addresses for that step.
+
+Each new union requires one INT8 MAX AllReduce with one byte per compact KV row per rank. The planner reads all ranks' selected row counts in one device-to-host transfer. Each sharing layer exchanges its own KV for the whole batch in one asynchronous AllGather, then restores the original compact page layout. Native split caches can overlap the gather with query projection. Native packed caches start the gather after projection and the cache write.
+
+All ranks pad to the largest selected row count, with a minimum of one row. On eight NPU ranks with 128-row pages, counts of at least 16,384 rows on the busiest rank round up to a whole page. The same protocol applies at full coverage. Dense or uneven selections can add overhead.
+
+On eight NPU ranks, split BF16 fields of widths 512 and 64 travel as two contiguous planes in the same gather. Each plane has its own zero padding. Other supported layouts pack fields together per row.
+
+For these two BF16 fields with 128-row pages on supported A3 devices, a deployment can optionally bundle Ascend C operators for marking, slot construction, packing and scatter. Follow `csrc/attention/sfa_dcp_on_demand/standalone/README.md` in the source checkout to build and verify them on the target runtime. The first eligible follower checks the package after device selection. If the plugin is absent or the runtime fingerprint differs, followers continue gathering selected KV with the existing operators. Incomplete installations and conflicting library registrations raise errors. Use the same build on all workers and restart them when changing builds.
+
+The persistent cache stays sharded and layerwise loading is unchanged. Compatible layers on the same stream can reuse one send/receive buffer pair per plan after the collective wait and scatter submission. The 192 MiB per-rank limit applies only to this retained pair. Larger transfers release both buffers after use. Budget separately for the full compact page arrays and slot vectors. Without fused scatter, the two-plane layout also stores one extra 4- or 8-byte index per gathered row, including padding. This path uses `index_copy_` when the custom SK scatter operator is unavailable.
+
+Decode, mixed prefill/decode batches, speculative decoding, PCP, sharded indexers, MTP, NoPE, TurboQuant, full-graph replay and stream capture keep their existing execution paths.
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
